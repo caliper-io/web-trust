@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.caliper-io/web-trust",
+  "title": "web-trust (Passive Domain Auth & Readiness over x402)",
+  "description": "Passive SPF/DMARC/CAA, HTTPS security headers, and robots.txt/llms.txt audit over x402 ($0.01 USDC on Base).",
+  "repository": {
+    "url": "https://github.com/caliper-io/web-trust",
+    "source": "github"
+  },
+  "version": "0.1.2",
+  "websiteUrl": "https://web-trust.caliper-io.workers.dev",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@caliper-io/web-trust",
+      "version": "0.1.2",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
