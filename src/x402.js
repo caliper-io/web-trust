@@ -6,7 +6,7 @@
 export const NETWORK_ASSETS = {
   "eip155:8453": {
     asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-    name: "USDC",
+    name: "USD Coin",
     version: "2",
   },
   "eip155:84532": {
@@ -37,7 +37,7 @@ function base64UrlEncode(bytes) {
 }
 
 function decodePemToDer(pem) {
-  const cleaned = pem
+  const cleaned = pem.replace(/\\n/g, "\n")
     .replace(/-----BEGIN [A-Z ]+-----/g, "")
     .replace(/-----END [A-Z ]+-----/g, "")
     .replace(/\s+/g, "");
@@ -203,7 +203,13 @@ export async function enforceX402(request, env, routeCfg, handler) {
     body: payloadBody,
   });
 
-  if (!verifyResp.ok) {
+  let verifyJson = {};
+  try {
+    verifyJson = await verifyResp.json();
+  } catch {
+    verifyJson = {};
+  }
+  if (!verifyResp.ok && verifyJson.isValid === undefined) {
     return new Response(JSON.stringify({ error: "facilitator_verify_error", status: verifyResp.status }), {
       status: 402,
       headers: {
@@ -212,8 +218,6 @@ export async function enforceX402(request, env, routeCfg, handler) {
       },
     });
   }
-
-  const verifyJson = await verifyResp.json();
   if (!verifyJson.isValid) {
     return new Response(
       JSON.stringify({ error: "payment_invalid", reason: verifyJson.invalidReason || "rejected" }),
