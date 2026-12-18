@@ -126,6 +126,18 @@ export function buildPaymentRequired({ requestUrl, description, amountAtomic, en
           input: { type: "http", method: "GET" },
           output: { type: "json", example: outputExample || { ok: true } },
         },
+        schema: {
+          type: "object",
+          properties: {
+            input: {
+              type: "object",
+              properties: { type: { type: "string", const: "http" }, method: { type: "string", const: "GET" } },
+              required: ["type", "method"],
+            },
+            output: { type: "object" },
+          },
+          required: ["input"],
+        },
       },
     },
   };

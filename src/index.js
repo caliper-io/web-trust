@@ -141,14 +141,80 @@ async function auditDomain(domain) {
   };
 }
 
+function openapiDoc(origin) {
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "web-trust",
+      version: "0.1.2",
+      description: "Passive domain email-auth (SPF/DMARC/CAA), HTTP security headers, and agent-readiness audit over x402.",
+      "x-guidance": "Call GET /v1/domain/{domain} with any public domain name (e.g. example.com) to inspect SPF, DMARC, MX, CAA, HTTPS security headers, robots.txt AI rules, and llms.txt presence. Costs $0.01 USDC on Base.",
+      contact: { email: "caliper.io@proton.me" },
+    },
+    servers: [{ url: origin }],
+    paths: {
+      "/health": {
+        get: {
+          operationId: "health",
+          security: [],
+          summary: "Service health check",
+          responses: { "200": { description: "Healthy" } },
+        },
+      },
+      "/v1/domain/{domain}": {
+        get: {
+          operationId: "auditDomain",
+          summary: "Passive DNS email-auth (SPF/DMARC/CAA), HTTPS security headers, and robots.txt/llms.txt audit",
+          tags: ["Security", "DNS"],
+          "x-payment-info": {
+            price: { mode: "fixed", currency: "USD", amount: "0.010000" },
+            protocols: [{ x402: {} }],
+          },
+          parameters: [
+            {
+              name: "domain",
+              in: "path",
+              required: true,
+              description: "Public domain name to audit (e.g. example.com).",
+              schema: { type: "string", example: "example.com" },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Passive domain trust and security snapshot",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      domain: { type: "string" },
+                      trust_score: { type: "integer" },
+                      email_auth: { type: "object" },
+                      http_security: { type: "object" },
+                      agent_readiness: { type: "object" },
+                    },
+                    required: ["domain", "trust_score", "email_auth", "http_security", "agent_readiness"],
+                  },
+                },
+              },
+            },
+            "402": { description: "Payment Required (x402)" },
+          },
+        },
+      },
+    },
+  };
+}
+
 function manifestDoc(origin, env) {
   return {
     service: "web-trust",
-    version: "0.1.0",
+    version: "0.1.2",
     protocol: "x402/v2",
     network: env.X402_NETWORK || "eip155:84532",
     price_usdc: "0.01",
     payTo: env.X402_PAY_TO || null,
+    openapi: `${origin}/openapi.json`,
     disclaimer: "Passive public DNS and standard metadata audit provided as-is without warranty.",
     endpoints: [
       {
@@ -182,6 +248,23 @@ export default {
     if (pathname === "/health") {
       return jsonResp({ ok: true, service: "web-trust", network: env.X402_NETWORK || "eip155:84532" });
     }
+    if (pathname === "/openapi.json") {
+      return jsonResp(openapiDoc(origin));
+    }
+    if (pathname === "/.well-known/api-catalog") {
+      return new Response(
+        JSON.stringify({
+          linkset: [
+            {
+              anchor: origin,
+              "service-desc": [{ href: `${origin}/openapi.json`, type: "application/openapi+json" }],
+              status: [{ href: `${origin}/health`, type: "application/json" }],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/linkset+json; charset=utf-8", "Access-Control-Allow-Origin": "*" } }
+      );
+    }
     if (pathname === "/" || pathname === "/.well-known/x402") {
       return jsonResp(manifestDoc(origin, env));
     }
@@ -194,9 +277,6 @@ export default {
 
     const match = pathname.match(/^\/v1\/domain\/([^/]+)$/);
     if (match) {
-      const domain = normalizeDomain(match[1]);
-      if (!domain) return jsonResp({ error: "invalid_public_domain" }, 400);
-
       return enforceX402(
         request,
         env,
@@ -205,7 +285,11 @@ export default {
           amountAtomic: PRICE_ATOMIC,
           outputExample: { domain: "example.com", trust_score: 75, email_auth: {}, http_security: {}, agent_readiness: {} },
         },
-        async () => jsonResp(await auditDomain(domain))
+        async () => {
+          const domain = normalizeDomain(match[1]);
+          if (!domain) return jsonResp({ error: "invalid_public_domain" }, 400);
+          return jsonResp(await auditDomain(domain));
+        }
       );
     }
 
