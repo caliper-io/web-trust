@@ -1,0 +1,262 @@
+/**
+ * Minimal, zero-dependency x402 v2 payment gate for Cloudflare Workers.
+ * Supports Base Sepolia (testnet) and Base Mainnet (USDC) with Bazaar metadata.
+ */
+
+export const NETWORK_ASSETS = {
+  "eip155:8453": {
+    asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    name: "USDC",
+    version: "2",
+  },
+  "eip155:84532": {
+    asset: "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+    name: "USDC",
+    version: "2",
+  },
+};
+
+function toBase64Json(obj) {
+  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function fromBase64Json(b64) {
+  const bin = atob(b64.trim());
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+function base64UrlEncode(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function decodePemToDer(pem) {
+  const cleaned = pem
+    .replace(/-----BEGIN [A-Z ]+-----/g, "")
+    .replace(/-----END [A-Z ]+-----/g, "")
+    .replace(/\s+/g, "");
+  const bin = atob(cleaned);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out.buffer;
+}
+
+/**
+ * Optional CDP JWT builder (ES256 PKCS#8 PEM) for Coinbase CDP Facilitator on Mainnet.
+ * Falls back cleanly to unauthenticated headers for x402.org testnet facilitator.
+ */
+async function buildFacilitatorHeaders(env, method, pathOnly) {
+  const headers = { "Content-Type": "application/json" };
+  if (env.CDP_API_KEY_ID && env.CDP_API_KEY_SECRET) {
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      const nonceBytes = crypto.getRandomValues(new Uint8Array(16));
+      const nonce = Array.from(nonceBytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      const host = new URL(env.FACILITATOR_URL).host;
+      const header = { alg: "ES256", kid: env.CDP_API_KEY_ID, typ: "JWT", nonce };
+      const payload = {
+        sub: env.CDP_API_KEY_ID,
+        iss: "cdp",
+        nbf: now,
+        exp: now + 120,
+        uri: `${method.toUpperCase()} ${host}${pathOnly}`,
+      };
+      const enc = new TextEncoder();
+      const signingInput = `${base64UrlEncode(enc.encode(JSON.stringify(header)))}.${base64UrlEncode(
+        enc.encode(JSON.stringify(payload))
+      )}`;
+      const key = await crypto.subtle.importKey(
+        "pkcs8",
+        decodePemToDer(env.CDP_API_KEY_SECRET),
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["sign"]
+      );
+      const sig = await crypto.subtle.sign(
+        { name: "ECDSA", hash: "SHA-256" },
+        key,
+        enc.encode(signingInput)
+      );
+      const jwt = `${signingInput}.${base64UrlEncode(new Uint8Array(sig))}`;
+      headers.Authorization = `Bearer ${jwt}`;
+    } catch {
+      // If a non-PEM static bearer token is configured instead
+      headers.Authorization = `Bearer ${env.CDP_API_KEY_SECRET}`;
+    }
+  }
+  return headers;
+}
+
+export function buildPaymentRequired({ requestUrl, description, amountAtomic, env, outputExample }) {
+  const network = env.X402_NETWORK || "eip155:84532";
+  const assetCfg = NETWORK_ASSETS[network];
+  if (!assetCfg) throw new Error(`Unsupported X402_NETWORK: ${network}`);
+  const payTo = env.X402_PAY_TO;
+  if (!payTo || !/^0x[0-9a-fA-F]{40}$/.test(payTo)) {
+    throw new Error("Missing or invalid receive-only X402_PAY_TO address");
+  }
+
+  const requirement = {
+    scheme: "exact",
+    network,
+    amount: String(amountAtomic),
+    asset: assetCfg.asset,
+    payTo,
+    maxTimeoutSeconds: 60,
+    extra: { name: assetCfg.name, version: assetCfg.version },
+  };
+
+  const doc = {
+    x402Version: 2,
+    resource: {
+      url: requestUrl,
+      description,
+      mimeType: "application/json",
+    },
+    accepts: [requirement],
+    extensions: {
+      bazaar: {
+        info: {
+          input: { type: "http", method: "GET" },
+          output: { type: "json", example: outputExample || { ok: true } },
+        },
+      },
+    },
+  };
+  return { doc, requirement };
+}
+
+export async function enforceX402(request, env, routeCfg, handler) {
+  const { doc, requirement } = buildPaymentRequired({
+    requestUrl: request.url,
+    description: routeCfg.description,
+    amountAtomic: routeCfg.amountAtomic,
+    env,
+    outputExample: routeCfg.outputExample,
+  });
+
+  const sigHeader =
+    request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
+
+  if (!sigHeader) {
+    return new Response(
+      JSON.stringify({
+        error: "payment_required",
+        x402Version: 2,
+        price_usdc: (Number(routeCfg.amountAtomic) / 1e6).toFixed(6),
+        network: requirement.network,
+        payTo: requirement.payTo,
+      }),
+      {
+        status: 402,
+        headers: {
+          "Content-Type": "application/json",
+          "PAYMENT-REQUIRED": toBase64Json(doc),
+          "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+        },
+      }
+    );
+  }
+
+  let paymentPayload;
+  try {
+    paymentPayload = fromBase64Json(sigHeader);
+  } catch {
+    return new Response(JSON.stringify({ error: "invalid_payment_signature_encoding" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  // Local test-only verification bypass (never enabled in production wrangler config)
+  if (env.X402_TEST_MODE === "1" && paymentPayload?.payload?.signature === "0xTEST_VALID") {
+    const bodyResp = await handler();
+    const settlement = {
+      success: true,
+      transaction: "0x" + "0".repeat(63) + "1",
+      network: requirement.network,
+      payer: paymentPayload?.payload?.authorization?.from || "0x0000000000000000000000000000000000000000",
+    };
+    const outHeaders = new Headers(bodyResp.headers);
+    outHeaders.set("PAYMENT-RESPONSE", toBase64Json(settlement));
+    outHeaders.set("Access-Control-Expose-Headers", "PAYMENT-REQUIRED, PAYMENT-RESPONSE");
+    return new Response(bodyResp.body, { status: bodyResp.status, headers: outHeaders });
+  }
+
+  const facilitatorBase = (env.FACILITATOR_URL || "https://x402.org/facilitator").replace(/\/+$/, "");
+  const payloadBody = JSON.stringify({
+    x402Version: 2,
+    paymentPayload,
+    paymentRequirements: requirement,
+  });
+
+  const verifyUrl = `${facilitatorBase}/verify`;
+  const verifyResp = await fetch(verifyUrl, {
+    method: "POST",
+    headers: await buildFacilitatorHeaders(env, "POST", new URL(verifyUrl).pathname),
+    body: payloadBody,
+  });
+
+  if (!verifyResp.ok) {
+    return new Response(JSON.stringify({ error: "facilitator_verify_error", status: verifyResp.status }), {
+      status: 402,
+      headers: {
+        "Content-Type": "application/json",
+        "PAYMENT-REQUIRED": toBase64Json(doc),
+      },
+    });
+  }
+
+  const verifyJson = await verifyResp.json();
+  if (!verifyJson.isValid) {
+    return new Response(
+      JSON.stringify({ error: "payment_invalid", reason: verifyJson.invalidReason || "rejected" }),
+      {
+        status: 402,
+        headers: {
+          "Content-Type": "application/json",
+          "PAYMENT-REQUIRED": toBase64Json(doc),
+        },
+      }
+    );
+  }
+
+  // Run handler before settlement so failed upstream lookups do not charge caller
+  const upstreamResp = await handler();
+  if (!upstreamResp.ok) {
+    return upstreamResp;
+  }
+
+  const settleUrl = `${facilitatorBase}/settle`;
+  const settleResp = await fetch(settleUrl, {
+    method: "POST",
+    headers: await buildFacilitatorHeaders(env, "POST", new URL(settleUrl).pathname),
+    body: payloadBody,
+  });
+
+  if (!settleResp.ok) {
+    return new Response(JSON.stringify({ error: "settlement_failed", status: settleResp.status }), {
+      status: 402,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const settlement = await settleResp.json();
+  if (settlement.success === false) {
+    return new Response(JSON.stringify({ error: "settlement_rejected", detail: settlement }), {
+      status: 402,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const outHeaders = new Headers(upstreamResp.headers);
+  outHeaders.set("PAYMENT-RESPONSE", toBase64Json(settlement));
+  outHeaders.set("Access-Control-Expose-Headers", "PAYMENT-REQUIRED, PAYMENT-RESPONSE");
+  return new Response(upstreamResp.body, { status: upstreamResp.status, headers: outHeaders });
+}

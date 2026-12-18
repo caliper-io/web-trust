@@ -1,0 +1,17 @@
+{
+  "name": "@caliper-io/web-trust",
+  "version": "0.1.0",
+  "description": "Passive domain SPF/DMARC, HTTPS header, and agent-readiness audit over x402",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "web-trust-mcp": "./mcp/index.mjs"
+  },
+  "files": [
+    "src/",
+    "mcp/",
+    "wrangler.toml",
+    "README.md",
+    "LICENSE"
+  ]
+}
