@@ -1,6 +1,6 @@
 /**
- * Minimal, zero-dependency x402 v2 payment gate for Cloudflare Workers.
- * Supports Base Sepolia (testnet) and Base Mainnet (USDC) with Bazaar metadata.
+ * Zero-dependency x402 v2 payment gate for Cloudflare Workers.
+ * Emits full x402 v2 challenge in both PAYMENT-REQUIRED header and JSON body.
  */
 
 export const NETWORK_ASSETS = {
@@ -37,7 +37,8 @@ function base64UrlEncode(bytes) {
 }
 
 function decodePemToDer(pem) {
-  const cleaned = pem.replace(/\\n/g, "\n")
+  const cleaned = pem
+    .replace(/\\n/g, "\n")
     .replace(/-----BEGIN [A-Z ]+-----/g, "")
     .replace(/-----END [A-Z ]+-----/g, "")
     .replace(/\s+/g, "");
@@ -47,10 +48,6 @@ function decodePemToDer(pem) {
   return out.buffer;
 }
 
-/**
- * Optional CDP JWT builder (ES256 PKCS#8 PEM) for Coinbase CDP Facilitator on Mainnet.
- * Falls back cleanly to unauthenticated headers for x402.org testnet facilitator.
- */
 async function buildFacilitatorHeaders(env, method, pathOnly) {
   const headers = { "Content-Type": "application/json" };
   if (env.CDP_API_KEY_ID && env.CDP_API_KEY_SECRET) {
@@ -83,18 +80,16 @@ async function buildFacilitatorHeaders(env, method, pathOnly) {
         key,
         enc.encode(signingInput)
       );
-      const jwt = `${signingInput}.${base64UrlEncode(new Uint8Array(sig))}`;
-      headers.Authorization = `Bearer ${jwt}`;
+      headers.Authorization = `Bearer ${signingInput}.${base64UrlEncode(new Uint8Array(sig))}`;
     } catch {
-      // If a non-PEM static bearer token is configured instead
       headers.Authorization = `Bearer ${env.CDP_API_KEY_SECRET}`;
     }
   }
   return headers;
 }
 
-export function buildPaymentRequired({ requestUrl, description, amountAtomic, env, outputExample }) {
-  const network = env.X402_NETWORK || "eip155:84532";
+export function buildPaymentRequired({ requestUrl, description, amountAtomic, env, outputExample, serviceName, tags }) {
+  const network = env.X402_NETWORK || "eip155:8453";
   const assetCfg = NETWORK_ASSETS[network];
   if (!assetCfg) throw new Error(`Unsupported X402_NETWORK: ${network}`);
   const payTo = env.X402_PAY_TO;
@@ -108,16 +103,19 @@ export function buildPaymentRequired({ requestUrl, description, amountAtomic, en
     amount: String(amountAtomic),
     asset: assetCfg.asset,
     payTo,
-    maxTimeoutSeconds: 60,
+    maxTimeoutSeconds: 300,
     extra: { name: assetCfg.name, version: assetCfg.version },
   };
 
   const doc = {
     x402Version: 2,
+    error: "Payment required",
     resource: {
       url: requestUrl,
       description,
       mimeType: "application/json",
+      ...(serviceName ? { serviceName } : {}),
+      ...(tags ? { tags } : {}),
     },
     accepts: [requirement],
     extensions: {
@@ -151,29 +149,23 @@ export async function enforceX402(request, env, routeCfg, handler) {
     amountAtomic: routeCfg.amountAtomic,
     env,
     outputExample: routeCfg.outputExample,
+    serviceName: routeCfg.serviceName || "caliper-hub",
+    tags: routeCfg.tags || [],
   });
 
   const sigHeader =
     request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
 
   if (!sigHeader) {
-    return new Response(
-      JSON.stringify({
-        error: "payment_required",
-        x402Version: 2,
-        price_usdc: (Number(routeCfg.amountAtomic) / 1e6).toFixed(6),
-        network: requirement.network,
-        payTo: requirement.payTo,
-      }),
-      {
-        status: 402,
-        headers: {
-          "Content-Type": "application/json",
-          "PAYMENT-REQUIRED": toBase64Json(doc),
-          "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
-        },
-      }
-    );
+    return new Response(JSON.stringify(doc), {
+      status: 402,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Access-Control-Allow-Origin": "*",
+        "PAYMENT-REQUIRED": toBase64Json(doc),
+        "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+      },
+    });
   }
 
   let paymentPayload;
@@ -182,11 +174,10 @@ export async function enforceX402(request, env, routeCfg, handler) {
   } catch {
     return new Response(JSON.stringify({ error: "invalid_payment_signature_encoding" }), {
       status: 400,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
     });
   }
 
-  // Local test-only verification bypass (never enabled in production wrangler config)
   if (env.X402_TEST_MODE === "1" && paymentPayload?.payload?.signature === "0xTEST_VALID") {
     const bodyResp = await handler();
     const settlement = {
@@ -201,7 +192,7 @@ export async function enforceX402(request, env, routeCfg, handler) {
     return new Response(bodyResp.body, { status: bodyResp.status, headers: outHeaders });
   }
 
-  const facilitatorBase = (env.FACILITATOR_URL || "https://x402.org/facilitator").replace(/\/+$/, "");
+  const facilitatorBase = (env.FACILITATOR_URL || "https://api.cdp.coinbase.com/platform/v2/x402").replace(/\/+$/, "");
   const payloadBody = JSON.stringify({
     x402Version: 2,
     paymentPayload,
@@ -222,28 +213,32 @@ export async function enforceX402(request, env, routeCfg, handler) {
     verifyJson = {};
   }
   if (!verifyResp.ok && verifyJson.isValid === undefined) {
-    return new Response(JSON.stringify({ error: "facilitator_verify_error", status: verifyResp.status }), {
+    return new Response(JSON.stringify({ ...doc, error: "facilitator_verify_error", status: verifyResp.status }), {
       status: 402,
       headers: {
         "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
         "PAYMENT-REQUIRED": toBase64Json(doc),
+        "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
       },
     });
   }
   if (!verifyJson.isValid) {
     return new Response(
-      JSON.stringify({ error: "payment_invalid", reason: verifyJson.invalidReason || "rejected" }),
+      JSON.stringify({ ...doc, error: "payment_invalid", reason: verifyJson.invalidReason || "rejected" }),
       {
         status: 402,
         headers: {
           "Content-Type": "application/json",
+          "Access-Control-Allow-Origin": "*",
           "PAYMENT-REQUIRED": toBase64Json(doc),
+          "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
         },
       }
     );
   }
 
-  // Run handler before settlement so failed upstream lookups do not charge caller
+  // Execute upstream handler before settling so 4xx/5xx responses never charge callers
   const upstreamResp = await handler();
   if (!upstreamResp.ok) {
     return upstreamResp;
@@ -259,7 +254,7 @@ export async function enforceX402(request, env, routeCfg, handler) {
   if (!settleResp.ok) {
     return new Response(JSON.stringify({ error: "settlement_failed", status: settleResp.status }), {
       status: 402,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
     });
   }
 
@@ -267,7 +262,7 @@ export async function enforceX402(request, env, routeCfg, handler) {
   if (settlement.success === false) {
     return new Response(JSON.stringify({ error: "settlement_rejected", detail: settlement }), {
       status: 402,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
     });
   }
 

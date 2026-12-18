@@ -234,16 +234,47 @@ export default {
         status: 204,
         headers: {
           "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, OPTIONS",
-          "Access-Control-Allow-Headers": "PAYMENT-SIGNATURE, X-PAYMENT, Content-Type",
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+          "Access-Control-Allow-Headers": "PAYMENT-SIGNATURE, X-PAYMENT, Content-Type, Accept",
           "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
         },
       });
     }
-    if (request.method !== "GET") return jsonResp({ error: "method_not_allowed" }, 405);
-
     const url = new URL(request.url);
     const { pathname, origin } = url;
+
+    if (pathname === "/mcp" && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch { return jsonResp({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400); }
+      const { id = null, method, params = {} } = body || {};
+      if (method === "initialize") {
+        return jsonResp({ jsonrpc: "2.0", id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "web-trust", version: "0.1.3" } } });
+      }
+      if (method === "notifications/initialized") return new Response(null, { status: 202, headers: { "Access-Control-Allow-Origin": "*" } });
+      if (method === "tools/list") {
+        return jsonResp({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            tools: [
+              { name: "domain_trust_audit", description: "Passive SPF/DMARC/CAA, HTTPS security headers, and robots.txt/llms.txt audit ($0.01 USDC via x402).", inputSchema: { type: "object", properties: { domain: { type: "string" } }, required: ["domain"] } },
+            ],
+          },
+        });
+      }
+      if (method === "tools/call") {
+        const a = params?.arguments || {};
+        if (params?.name !== "domain_trust_audit") return jsonResp({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown tool" } });
+        const dom = encodeURIComponent(String(a.domain || "example.com"));
+        const h = new Headers();
+        const sig = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
+        if (sig) h.set("PAYMENT-SIGNATURE", sig);
+        const sub = await this.fetch(new Request(`${origin}/v1/domain/${dom}`, { method: "GET", headers: h }), env);
+        return jsonResp({ jsonrpc: "2.0", id, result: { isError: sub.status >= 400, content: [{ type: "text", text: await sub.text() }] } });
+      }
+      return jsonResp({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
+    }
+    if (request.method !== "GET") return jsonResp({ error: "method_not_allowed" }, 405);
 
     if (pathname === "/health") {
       return jsonResp({ ok: true, service: "web-trust", network: env.X402_NETWORK || "eip155:84532" });
@@ -265,7 +296,7 @@ export default {
         { status: 200, headers: { "Content-Type": "application/linkset+json; charset=utf-8", "Access-Control-Allow-Origin": "*" } }
       );
     }
-    if (pathname === "/" || pathname === "/.well-known/x402") {
+    if (pathname === "/" || pathname === "/.well-known/x402" || pathname === "/.well-known/x402.json") {
       return jsonResp(manifestDoc(origin, env));
     }
     if (pathname === "/llms.txt") {
