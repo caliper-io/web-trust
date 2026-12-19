@@ -257,7 +257,7 @@ export default {
           id,
           result: {
             tools: [
-              { name: "domain_trust_audit", description: "Passive SPF/DMARC/CAA, HTTPS security headers, and robots.txt/llms.txt audit ($0.01 USDC via x402).", inputSchema: { type: "object", properties: { domain: { type: "string" } }, required: ["domain"] } },
+              { name: "domain_trust_audit", description: "Passive SPF/DMARC/CAA, HTTPS security headers, and robots.txt/llms.txt audit ($0.01 USDC via x402).", annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true }, inputSchema: { type: "object", properties: { domain: { type: "string" } }, required: ["domain"] } },
             ],
           },
         });

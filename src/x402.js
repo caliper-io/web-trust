@@ -1,18 +1,38 @@
 /**
- * Zero-dependency x402 v2 payment gate for Cloudflare Workers.
- * Emits full x402 v2 challenge in both PAYMENT-REQUIRED header and JSON body.
+ * Multi-chain x402 v2 (+ v1 header compat) payment gate for Cloudflare Workers.
+ * Settles USDC across Base, Solana, Arbitrum, and Polygon via Coinbase CDP Facilitator.
  */
 
 export const NETWORK_ASSETS = {
   "eip155:8453": {
+    kind: "evm",
+    v1Name: "base",
     asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-    name: "USD Coin",
-    version: "2",
+    extra: { name: "USD Coin", version: "2" },
+  },
+  "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp": {
+    kind: "solana",
+    v1Name: "solana",
+    asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    extra: { feePayer: "BENrLoUbndxoNMUS5JXApGMtNykLjFXXixMtpDwDR9SP" },
+  },
+  "eip155:42161": {
+    kind: "evm",
+    v1Name: "arbitrum",
+    asset: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+    extra: { name: "USD Coin", version: "2" },
+  },
+  "eip155:137": {
+    kind: "evm",
+    v1Name: "polygon",
+    asset: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",
+    extra: { name: "USD Coin", version: "2" },
   },
   "eip155:84532": {
+    kind: "evm",
+    v1Name: "base-sepolia",
     asset: "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
-    name: "USDC",
-    version: "2",
+    extra: { name: "USDC", version: "2" },
   },
 };
 
@@ -88,25 +108,41 @@ async function buildFacilitatorHeaders(env, method, pathOnly) {
   return headers;
 }
 
-export function buildPaymentRequired({ requestUrl, description, amountAtomic, env, outputExample, serviceName, tags }) {
-  const network = env.X402_NETWORK || "eip155:8453";
-  const assetCfg = NETWORK_ASSETS[network];
-  if (!assetCfg) throw new Error(`Unsupported X402_NETWORK: ${network}`);
-  const payTo = env.X402_PAY_TO;
-  if (!payTo || !/^0x[0-9a-fA-F]{40}$/.test(payTo)) {
+export function buildActiveAccepts(amountAtomic, env) {
+  const primaryNet = env.X402_NETWORK || "eip155:8453";
+  const evmPayTo = env.X402_PAY_TO;
+  const solPayTo = env.X402_SOLANA_PAY_TO || "";
+  if (!evmPayTo || !/^0x[0-9a-fA-F]{40}$/.test(evmPayTo)) {
     throw new Error("Missing or invalid receive-only X402_PAY_TO address");
   }
 
-  const requirement = {
-    scheme: "exact",
-    network,
-    amount: String(amountAtomic),
-    asset: assetCfg.asset,
-    payTo,
-    maxTimeoutSeconds: 300,
-    extra: { name: assetCfg.name, version: assetCfg.version },
-  };
+  // Always list primary EVM Base option first so strict Base clients pick accepts[0] cleanly
+  const chains = primaryNet === "eip155:84532"
+    ? ["eip155:84532"]
+    : [
+        "eip155:8453",
+        ...(solPayTo ? ["solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"] : []),
+        "eip155:42161",
+        "eip155:137",
+      ];
 
+  return chains.map((net) => {
+    const cfg = NETWORK_ASSETS[net];
+    const payTo = cfg.kind === "solana" ? solPayTo : evmPayTo;
+    return {
+      scheme: "exact",
+      network: net,
+      amount: String(amountAtomic),
+      asset: cfg.asset,
+      payTo,
+      maxTimeoutSeconds: 300,
+      extra: { ...cfg.extra },
+    };
+  });
+}
+
+export function buildPaymentRequired({ requestUrl, description, amountAtomic, env, outputExample, serviceName, tags }) {
+  const accepts = buildActiveAccepts(amountAtomic, env);
   const doc = {
     x402Version: 2,
     error: "Payment required",
@@ -117,7 +153,7 @@ export function buildPaymentRequired({ requestUrl, description, amountAtomic, en
       ...(serviceName ? { serviceName } : {}),
       ...(tags ? { tags } : {}),
     },
-    accepts: [requirement],
+    accepts,
     extensions: {
       bazaar: {
         info: {
@@ -139,11 +175,37 @@ export function buildPaymentRequired({ requestUrl, description, amountAtomic, en
       },
     },
   };
-  return { doc, requirement };
+  return { doc, accepts };
+}
+
+function matchRequirement(accepts, paymentPayload, requestUrl, description) {
+  const pVer = Number(paymentPayload?.x402Version || 2);
+  const targetNet = paymentPayload?.accepted?.network || paymentPayload?.network || "";
+  if (pVer === 1) {
+    const found = accepts.find((a) => NETWORK_ASSETS[a.network]?.v1Name === targetNet || a.network === targetNet) || accepts[0];
+    const cfg = NETWORK_ASSETS[found.network];
+    return {
+      x402Version: 1,
+      requirement: {
+        scheme: "exact",
+        network: cfg.v1Name,
+        maxAmountRequired: found.amount,
+        resource: requestUrl,
+        description,
+        mimeType: "application/json",
+        payTo: found.payTo,
+        maxTimeoutSeconds: found.maxTimeoutSeconds,
+        asset: found.asset,
+        extra: found.extra,
+      },
+    };
+  }
+  const found = accepts.find((a) => a.network === targetNet) || accepts[0];
+  return { x402Version: 2, requirement: found };
 }
 
 export async function enforceX402(request, env, routeCfg, handler) {
-  const { doc, requirement } = buildPaymentRequired({
+  const { doc, accepts } = buildPaymentRequired({
     requestUrl: request.url,
     description: routeCfg.description,
     amountAtomic: routeCfg.amountAtomic,
@@ -178,12 +240,14 @@ export async function enforceX402(request, env, routeCfg, handler) {
     });
   }
 
+  const matched = matchRequirement(accepts, paymentPayload, request.url, routeCfg.description);
+
   if (env.X402_TEST_MODE === "1" && paymentPayload?.payload?.signature === "0xTEST_VALID") {
     const bodyResp = await handler();
     const settlement = {
       success: true,
       transaction: "0x" + "0".repeat(63) + "1",
-      network: requirement.network,
+      network: matched.requirement.network,
       payer: paymentPayload?.payload?.authorization?.from || "0x0000000000000000000000000000000000000000",
     };
     const outHeaders = new Headers(bodyResp.headers);
@@ -194,9 +258,9 @@ export async function enforceX402(request, env, routeCfg, handler) {
 
   const facilitatorBase = (env.FACILITATOR_URL || "https://api.cdp.coinbase.com/platform/v2/x402").replace(/\/+$/, "");
   const payloadBody = JSON.stringify({
-    x402Version: 2,
+    x402Version: matched.x402Version,
     paymentPayload,
-    paymentRequirements: requirement,
+    paymentRequirements: matched.requirement,
   });
 
   const verifyUrl = `${facilitatorBase}/verify`;
