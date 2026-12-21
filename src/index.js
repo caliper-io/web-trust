@@ -267,10 +267,47 @@ export default {
         if (params?.name !== "domain_trust_audit") return jsonResp({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown tool" } });
         const dom = encodeURIComponent(String(a.domain || "example.com"));
         const h = new Headers();
+        const metaPayment = params?._meta?.["x402/payment"] ?? body?._meta?.["x402/payment"];
         const sig = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
-        if (sig) h.set("PAYMENT-SIGNATURE", sig);
+        if (sig) {
+          h.set("PAYMENT-SIGNATURE", sig);
+        } else if (metaPayment !== undefined && metaPayment !== null) {
+          if (typeof metaPayment === "string") {
+            h.set("PAYMENT-SIGNATURE", metaPayment);
+          } else {
+            const bytes = new TextEncoder().encode(JSON.stringify(metaPayment));
+            let bin = "";
+            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+            h.set("PAYMENT-SIGNATURE", btoa(bin));
+          }
+        }
         const sub = await this.fetch(new Request(`${origin}/v1/domain/${dom}`, { method: "GET", headers: h }), env);
-        return jsonResp({ jsonrpc: "2.0", id, result: { isError: sub.status >= 400, content: [{ type: "text", text: await sub.text() }] } });
+        const txt = await sub.text();
+        let parsed = null;
+        try { parsed = JSON.parse(txt); } catch { parsed = null; }
+        const resultMeta = {};
+        if (sub.status === 402 && parsed && typeof parsed === "object") {
+          resultMeta["x402/error"] = parsed;
+        }
+        const payRespHeader = sub.headers.get("PAYMENT-RESPONSE");
+        if (payRespHeader) {
+          try {
+            const bin = atob(payRespHeader.trim());
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            resultMeta["x402/payment-response"] = JSON.parse(new TextDecoder().decode(bytes));
+          } catch {}
+        }
+        return jsonResp({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: sub.status >= 400,
+            content: [{ type: "text", text: txt }],
+            ...(sub.status === 402 && parsed && typeof parsed === "object" ? { structuredContent: parsed } : {}),
+            ...(Object.keys(resultMeta).length > 0 ? { _meta: resultMeta } : {}),
+          },
+        });
       }
       return jsonResp({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
     }

@@ -234,9 +234,15 @@ export async function enforceX402(request, env, routeCfg, handler) {
   try {
     paymentPayload = fromBase64Json(sigHeader);
   } catch {
-    return new Response(JSON.stringify({ error: "invalid_payment_signature_encoding" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+    const errDoc = { ...doc, error: "invalid_payment_signature_encoding" };
+    return new Response(JSON.stringify(errDoc), {
+      status: 402,
+      headers: {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+        "PAYMENT-REQUIRED": toBase64Json(errDoc),
+        "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+      },
     });
   }
 
@@ -277,25 +283,31 @@ export async function enforceX402(request, env, routeCfg, handler) {
     verifyJson = {};
   }
   if (!verifyResp.ok && verifyJson.isValid === undefined) {
-    return new Response(JSON.stringify({ ...doc, error: "facilitator_verify_error", status: verifyResp.status }), {
+    const errDoc = { ...doc, error: "facilitator_verify_error", status: verifyResp.status };
+    return new Response(JSON.stringify(errDoc), {
       status: 402,
       headers: {
         "Content-Type": "application/json",
         "Access-Control-Allow-Origin": "*",
-        "PAYMENT-REQUIRED": toBase64Json(doc),
+        "PAYMENT-REQUIRED": toBase64Json(errDoc),
         "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
       },
     });
   }
   if (!verifyJson.isValid) {
+    const invalidDoc = {
+      ...doc,
+      error: verifyJson.invalidReason ? `payment_invalid: ${verifyJson.invalidReason}` : "payment_invalid",
+      reason: verifyJson.invalidReason || "rejected",
+    };
     return new Response(
-      JSON.stringify({ ...doc, error: "payment_invalid", reason: verifyJson.invalidReason || "rejected" }),
+      JSON.stringify(invalidDoc),
       {
         status: 402,
         headers: {
           "Content-Type": "application/json",
           "Access-Control-Allow-Origin": "*",
-          "PAYMENT-REQUIRED": toBase64Json(doc),
+          "PAYMENT-REQUIRED": toBase64Json(invalidDoc),
           "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
         },
       }
